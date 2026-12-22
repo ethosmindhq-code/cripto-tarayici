@@ -1,8 +1,9 @@
 // Kripto Tarayıcı - Android (Flutter)
-// Üstte Binance / MEXC düğmesi. Her borsanın kendi sekmeleri ve tarama sonuçları var.
+// Üstte zaman dilimi (1 Günlük / 4 Saatlik) ve Binance / MEXC / Portföy düğmeleri.
 //   Binance: Ana Coinler, Memecoinler
 //   MEXC:    Ana Coinler, Memecoinler, Binance'te Yok
-// Veri: borsaların herkese açık API'leri (anahtar gerekmez). Otomatik alım YOK, sadece sinyal.
+// Tarama sonuçları telefona kaydedilir, yeni tarama yapana kadar ekranda kalır.
+// Otomatik alım YOK: sadece sinyal ve sanal (gerçek parasız) deneme.
 
 import 'dart:convert';
 import 'dart:math' as math;
@@ -10,18 +11,35 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+late SharedPreferences prefs;
+final ValueNotifier<String> timeframe = ValueNotifier<String>('1d');
+
 class Ex {
-  final String name, host;
+  final String name;
+  final List<String> hosts; // ilk adres çalışmazsa sıradakiler denenir
   final int pageSize, maxPages;
-  const Ex(this.name, this.host, this.pageSize, this.maxPages);
+  const Ex(this.name, this.hosts, this.pageSize, this.maxPages);
 }
 
-const binance = Ex('Binance', 'https://api.binance.com', 1000, 5);
-const mexc = Ex('MEXC', 'https://api.mexc.com', 500, 8);
+const binance = Ex(
+  'Binance',
+  [
+    'https://api.binance.com',
+    'https://api1.binance.com',
+    'https://api2.binance.com',
+    'https://api3.binance.com',
+    'https://api4.binance.com',
+    'https://data-api.binance.vision',
+  ],
+  1000,
+  5,
+);
+const mexc = Ex('MEXC', ['https://api.mexc.com'], 500, 8);
 
 const topN = 60;
 const mexcOnlyN = 50;
 const mexcOnlyMinVolume = 300000.0; // 24 saatlik en az hacim (USDT), düşük likidite elemesi
+const maxPages4h = 4; // 4 saatlik veride en fazla ~4000 mum (yaklaşık 1,8 yıl)
 const exclude = {'USDC', 'FDUSD', 'TUSD', 'USDP', 'DAI', 'EUR', 'TRY', 'BUSD', 'USDE', 'PAXG', 'USD1'};
 
 const memeList = [
@@ -70,6 +88,16 @@ const risky = Params(
     emaLen: 50, donIn: 10, donOut: 5, chandLen: 14, chandMult: 4.0,
     adxMin: 15, cost: 0.004, minTrades: 5, minPf: 1.2, maxDd: -0.6);
 
+// 4 saatlik grafikte aynı gösterge ayarları kullanılır; işlem sayısı çok arttığı için
+// sinyal filtresindeki en az işlem şartı 3 katına çıkarılır.
+Params tfParams(Params p, String tf) => tf == '4h'
+    ? Params(
+        emaLen: p.emaLen, donIn: p.donIn, donOut: p.donOut, chandLen: p.chandLen, chandMult: p.chandMult,
+        adxMin: p.adxMin, cost: p.cost, minTrades: p.minTrades * 3, minPf: p.minPf, maxDd: p.maxDd)
+    : p;
+
+String tfLabel(String tf) => tf == '4h' ? '4S' : '1G';
+
 class Candle {
   final double o, h, l, c;
   Candle(this.o, this.h, this.l, this.c);
@@ -85,9 +113,47 @@ class Result {
   final String sym;
   final bool buyNow, good;
   final double price, stop;
-  final int days;
+  final int days; // mum sayısı
   final Stats s;
   Result(this.sym, this.buyNow, this.good, this.price, this.stop, this.days, this.s);
+
+  // Sonsuz/NaN değerler JSON'a yazılamadığı için sayılar yazı olarak saklanır.
+  Map<String, dynamic> toJson() => {
+        'sym': sym,
+        'buyNow': buyNow,
+        'good': good,
+        'price': price.toString(),
+        'stop': stop.toString(),
+        'days': days,
+        'n': s.n,
+        'win': s.win.toString(),
+        'pf': s.pf.toString(),
+        'avg': s.avg.toString(),
+        'mdd': s.mdd.toString(),
+        'total': s.total.toString(),
+      };
+
+  factory Result.fromJson(Map<String, dynamic> j) => Result(
+        j['sym'],
+        j['buyNow'],
+        j['good'],
+        _d(j['price']),
+        _d(j['stop']),
+        j['days'] as int,
+        Stats(j['n'] as int, _d(j['win']), _d(j['pf']), _d(j['avg']), _d(j['mdd']), _d(j['total'])),
+      );
+}
+
+class ScanData {
+  final List<Result> results;
+  final int ts;
+  ScanData(this.results, this.ts);
+  String encode() => jsonEncode({'ts': ts, 'results': results.map((r) => r.toJson()).toList()});
+  factory ScanData.parse(String s) {
+    final m = jsonDecode(s) as Map<String, dynamic>;
+    final list = (m['results'] as List).map((e) => Result.fromJson(Map<String, dynamic>.from(e))).toList();
+    return ScanData(list, m['ts'] as int);
+  }
 }
 
 // ---------- Göstergeler ----------
@@ -170,7 +236,7 @@ Result analyze(String sym, List<Candle> cs, Params p) {
     exit[i] = c[i] < chand[i] || c[i] < donLow[i];
   }
 
-  // Backtest: sinyal kapanışta, işlem ertesi gün açılışta
+  // Backtest: sinyal mum kapanışında, işlem ertesi mumun açılışında
   final trades = <double>[];
   var inPos = false;
   var entry = 0.0;
@@ -215,16 +281,30 @@ Result analyze(String sym, List<Candle> cs, Params p) {
 // ---------- Veri ----------
 double _d(dynamic v) => double.parse(v.toString());
 
-Future<List<dynamic>> _getList(String url) async {
-  final r = await http.get(Uri.parse(url));
-  final raw = jsonDecode(r.body);
-  if (raw is! List) throw Exception('Beklenmeyen yanıt: $url');
-  return raw;
+final Map<String, int> _hostIdx = {};
+
+// Bir adres bağlantıyı koparırsa (ör. operatör engeli) sıradaki yedek adres denenir.
+Future<dynamic> apiGet(Ex ex, String path) async {
+  Object? lastErr;
+  final start = _hostIdx[ex.name] ?? 0;
+  for (var k = 0; k < ex.hosts.length; k++) {
+    final i = (start + k) % ex.hosts.length;
+    try {
+      final r = await http.get(Uri.parse('${ex.hosts[i]}$path')).timeout(const Duration(seconds: 15));
+      final raw = jsonDecode(r.body);
+      _hostIdx[ex.name] = i;
+      return raw;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw Exception('${ex.name} bağlantısı kurulamadı: $lastErr');
 }
 
 // Hacme göre en çok işlem gören USDT pariteleri
 Future<List<String>> topSymbols(Ex ex) async {
-  final data = await _getList('${ex.host}/api/v3/ticker/24hr');
+  final data = await apiGet(ex, '/api/v3/ticker/24hr');
+  if (data is! List) throw Exception('${ex.name} beklenmeyen yanıt verdi');
   final rows = <MapEntry<String, double>>[];
   for (final t in data) {
     final s = t['symbol'] as String;
@@ -241,9 +321,11 @@ Future<List<String>> memeSymbols(Ex ex) async => ex.name == 'MEXC' ? memeListMex
 
 // MEXC'de olup Binance'te USDT paritesi olmayan, yeterli hacmi olan coinler
 Future<List<String>> mexcOnlySymbols() async {
-  final bl = await _getList('${binance.host}/api/v3/ticker/price');
+  final bl = await apiGet(binance, '/api/v3/ticker/price');
+  if (bl is! List) throw Exception('Binance beklenmeyen yanıt verdi');
   final binanceSet = bl.map((e) => e['symbol'] as String).toSet();
-  final ml = await _getList('${mexc.host}/api/v3/ticker/24hr');
+  final ml = await apiGet(mexc, '/api/v3/ticker/24hr');
+  if (ml is! List) throw Exception('MEXC beklenmeyen yanıt verdi');
   final rows = <MapEntry<String, double>>[];
   for (final t in ml) {
     final s = t['symbol'] as String;
@@ -257,15 +339,15 @@ Future<List<String>> mexcOnlySymbols() async {
   return rows.take(mexcOnlyN).map((e) => e.key).toList();
 }
 
-// Tüm günlük geçmişi sayfa sayfa (geriye doğru) çeker.
-Future<List<Candle>> fetchCandles(Ex ex, String sym) async {
+// Geçmişi sayfa sayfa (geriye doğru) çeker. tf: '1d' veya '4h'
+Future<List<Candle>> fetchCandles(Ex ex, String sym, String tf) async {
   var all = <Candle>[];
   int? endTime;
-  for (var page = 0; page < ex.maxPages; page++) {
-    final url = '${ex.host}/api/v3/klines?symbol=$sym&interval=1d&limit=${ex.pageSize}' +
+  final pages = tf == '4h' ? maxPages4h : ex.maxPages;
+  for (var page = 0; page < pages; page++) {
+    final path = '/api/v3/klines?symbol=$sym&interval=$tf&limit=${ex.pageSize}' +
         (endTime != null ? '&endTime=$endTime' : '');
-    final r = await http.get(Uri.parse(url));
-    final raw = jsonDecode(r.body);
+    final raw = await apiGet(ex, path);
     if (raw is! List) {
       if (page == 0) throw Exception('veri yok: $sym');
       break;
@@ -278,7 +360,7 @@ Future<List<Candle>> fetchCandles(Ex ex, String sym) async {
     await Future.delayed(const Duration(milliseconds: 60));
   }
   if (all.length < 2) throw Exception('yetersiz veri: $sym');
-  all.removeLast(); // oluşmakta olan günlük mumu at
+  all.removeLast(); // oluşmakta olan son mumu at
   return all;
 }
 
@@ -295,50 +377,50 @@ String fmtTime(int ms) {
 }
 
 Future<double> livePrice(Ex ex, String sym) async {
-  final r = await http.get(Uri.parse('${ex.host}/api/v3/ticker/price?symbol=$sym'));
-  final m = jsonDecode(r.body);
+  final m = await apiGet(ex, '/api/v3/ticker/price?symbol=$sym');
   if (m is! Map || m['price'] == null) throw Exception('Fiyat alınamadı: $sym');
   return _d(m['price']);
 }
 
 class Pos {
-  final String ex, sym, pk;
+  final String ex, sym, pk, tf;
   final double entry, stop, usdt, cost;
   final int ts;
-  Pos(this.ex, this.sym, this.pk, this.entry, this.stop, this.usdt, this.cost, this.ts);
-  Map<String, dynamic> toJson() =>
-      {'ex': ex, 'sym': sym, 'pk': pk, 'entry': entry, 'stop': stop, 'usdt': usdt, 'cost': cost, 'ts': ts};
-  factory Pos.fromJson(Map<String, dynamic> j) => Pos(j['ex'], j['sym'], j['pk'], (j['entry'] as num).toDouble(),
+  Pos(this.ex, this.sym, this.pk, this.tf, this.entry, this.stop, this.usdt, this.cost, this.ts);
+  Map<String, dynamic> toJson() => {
+        'ex': ex, 'sym': sym, 'pk': pk, 'tf': tf, 'entry': entry, 'stop': stop, 'usdt': usdt, 'cost': cost, 'ts': ts
+      };
+  factory Pos.fromJson(Map<String, dynamic> j) => Pos(
+      j['ex'], j['sym'], j['pk'], (j['tf'] ?? '1d') as String, (j['entry'] as num).toDouble(),
       (j['stop'] as num).toDouble(), (j['usdt'] as num).toDouble(), (j['cost'] as num).toDouble(), j['ts'] as int);
 }
 
 class Closed {
-  final String ex, sym;
+  final String ex, sym, tf;
   final double entry, exit, usdt, cost;
   final int tsIn, tsOut;
-  Closed(this.ex, this.sym, this.entry, this.exit, this.usdt, this.cost, this.tsIn, this.tsOut);
+  Closed(this.ex, this.sym, this.tf, this.entry, this.exit, this.usdt, this.cost, this.tsIn, this.tsOut);
   double get pct => pnlPct(entry, exit, cost);
   double get gain => usdt * pct / 100;
   Map<String, dynamic> toJson() => {
-        'ex': ex, 'sym': sym, 'entry': entry, 'exit': exit, 'usdt': usdt, 'cost': cost, 'tsIn': tsIn, 'tsOut': tsOut
+        'ex': ex, 'sym': sym, 'tf': tf, 'entry': entry, 'exit': exit, 'usdt': usdt, 'cost': cost,
+        'tsIn': tsIn, 'tsOut': tsOut
       };
-  factory Closed.fromJson(Map<String, dynamic> j) => Closed(j['ex'], j['sym'], (j['entry'] as num).toDouble(),
-      (j['exit'] as num).toDouble(), (j['usdt'] as num).toDouble(), (j['cost'] as num).toDouble(), j['tsIn'] as int,
-      j['tsOut'] as int);
+  factory Closed.fromJson(Map<String, dynamic> j) => Closed(
+      j['ex'], j['sym'], (j['tf'] ?? '1d') as String, (j['entry'] as num).toDouble(), (j['exit'] as num).toDouble(),
+      (j['usdt'] as num).toDouble(), (j['cost'] as num).toDouble(), j['tsIn'] as int, j['tsOut'] as int);
 }
 
 class Portfolio extends ChangeNotifier {
   List<Pos> open = [];
   List<Closed> closed = [];
-  SharedPreferences? prefs;
 
   Future<void> load() async {
     try {
-      prefs = await SharedPreferences.getInstance();
-      open = (jsonDecode(prefs!.getString('open') ?? '[]') as List)
+      open = (jsonDecode(prefs.getString('open') ?? '[]') as List)
           .map((e) => Pos.fromJson(Map<String, dynamic>.from(e)))
           .toList();
-      closed = (jsonDecode(prefs!.getString('closed') ?? '[]') as List)
+      closed = (jsonDecode(prefs.getString('closed') ?? '[]') as List)
           .map((e) => Closed.fromJson(Map<String, dynamic>.from(e)))
           .toList();
     } catch (_) {}
@@ -346,17 +428,15 @@ class Portfolio extends ChangeNotifier {
   }
 
   Future<void> _save() async {
-    final p = prefs;
-    if (p == null) return;
-    await p.setString('open', jsonEncode(open.map((e) => e.toJson()).toList()));
-    await p.setString('closed', jsonEncode(closed.map((e) => e.toJson()).toList()));
+    await prefs.setString('open', jsonEncode(open.map((e) => e.toJson()).toList()));
+    await prefs.setString('closed', jsonEncode(closed.map((e) => e.toJson()).toList()));
   }
 
-  bool has(String ex, String sym) => open.any((p) => p.ex == ex && p.sym == sym);
+  bool has(String ex, String sym, String tf) => open.any((p) => p.ex == ex && p.sym == sym && p.tf == tf);
 
-  Future<void> buy(Ex ex, Result r, String pk) async {
+  Future<void> buy(Ex ex, Result r, String pk, String tf) async {
     final price = await livePrice(ex, r.sym);
-    open.add(Pos(ex.name, r.sym, pk, price, r.stop.isFinite ? r.stop : 0.0, virtualUsdt, paramsOf(pk).cost,
+    open.add(Pos(ex.name, r.sym, pk, tf, price, r.stop.isFinite ? r.stop : 0.0, virtualUsdt, paramsOf(pk).cost,
         DateTime.now().millisecondsSinceEpoch));
     await _save();
     notifyListeners();
@@ -365,7 +445,8 @@ class Portfolio extends ChangeNotifier {
   Future<void> sell(Pos p) async {
     final price = await livePrice(exOf(p.ex), p.sym);
     open.remove(p);
-    closed.insert(0, Closed(p.ex, p.sym, p.entry, price, p.usdt, p.cost, p.ts, DateTime.now().millisecondsSinceEpoch));
+    closed.insert(
+        0, Closed(p.ex, p.sym, p.tf, p.entry, price, p.usdt, p.cost, p.ts, DateTime.now().millisecondsSinceEpoch));
     await _save();
     notifyListeners();
   }
@@ -376,6 +457,8 @@ final portfolio = Portfolio();
 // ---------- Arayüz ----------
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  prefs = await SharedPreferences.getInstance();
+  timeframe.value = prefs.getString('tf') ?? '1d';
   await portfolio.load();
   runApp(const MyApp());
 }
@@ -405,16 +488,18 @@ class _HomePageState extends State<HomePage> {
       names: const ['Ana Coinler', 'Memecoinler'],
       tabs: [
         ScanTab(
+          tabKey: 'bn_main',
           ex: binance,
           p: standard,
           getSymbols: () => topSymbols(binance),
-          note: 'Binance, hacme göre ilk 60 coin. Kurallar: EMA200 üstü, 20 gün zirve kırılımı, ADX>20.',
+          note: 'Binance, hacme göre ilk 60 coin. Kurallar: EMA200 üstü, 20 mum zirve kırılımı, ADX>20.',
         ),
         ScanTab(
+          tabKey: 'bn_meme',
           ex: binance,
           p: meme,
           getSymbols: () => memeSymbols(binance),
-          note: 'Binance memecoinleri, esnek kurallar: EMA50 üstü, 10 gün zirve kırılımı, ADX>15, geniş stop. '
+          note: 'Binance memecoinleri, esnek kurallar: EMA50 üstü, 10 mum zirve kırılımı, ADX>15, geniş stop. '
               'Çok oynaktır, ani %50+ düşüşler olabilir.',
         ),
       ],
@@ -423,12 +508,14 @@ class _HomePageState extends State<HomePage> {
       names: const ['Ana Coinler', 'Memecoinler', "Binance'te Yok"],
       tabs: [
         ScanTab(
+          tabKey: 'mx_main',
           ex: mexc,
           p: standard,
           getSymbols: () => topSymbols(mexc),
-          note: 'MEXC, hacme göre ilk 60 coin. Kurallar: EMA200 üstü, 20 gün zirve kırılımı, ADX>20.',
+          note: 'MEXC, hacme göre ilk 60 coin. Kurallar: EMA200 üstü, 20 mum zirve kırılımı, ADX>20.',
         ),
         ScanTab(
+          tabKey: 'mx_meme',
           ex: mexc,
           p: meme,
           getSymbols: () => memeSymbols(mexc),
@@ -436,6 +523,7 @@ class _HomePageState extends State<HomePage> {
               'Çok oynaktır, ani %50+ düşüşler olabilir.',
         ),
         ScanTab(
+          tabKey: 'mx_only',
           ex: mexc,
           p: risky,
           getSymbols: mexcOnlySymbols,
@@ -446,9 +534,27 @@ class _HomePageState extends State<HomePage> {
     );
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Kripto Tarayıcı (1D)')),
+      appBar: AppBar(title: const Text('Kripto Tarayıcı')),
       body: Column(
         children: [
+          if (sel != 2)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+              child: ValueListenableBuilder<String>(
+                valueListenable: timeframe,
+                builder: (context, t, _) => SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: '1d', label: Text('1 Günlük')),
+                    ButtonSegment(value: '4h', label: Text('4 Saatlik')),
+                  ],
+                  selected: {t},
+                  onSelectionChanged: (s) {
+                    timeframe.value = s.first;
+                    prefs.setString('tf', s.first);
+                  },
+                ),
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.all(8),
             child: SegmentedButton<int>(
@@ -488,11 +594,18 @@ class ExchangeView extends StatelessWidget {
 }
 
 class ScanTab extends StatefulWidget {
+  final String tabKey;
   final Ex ex;
   final Params p;
   final Future<List<String>> Function() getSymbols;
   final String note;
-  const ScanTab({super.key, required this.ex, required this.p, required this.getSymbols, required this.note});
+  const ScanTab(
+      {super.key,
+      required this.tabKey,
+      required this.ex,
+      required this.p,
+      required this.getSymbols,
+      required this.note});
   @override
   State<ScanTab> createState() => _ScanTabState();
 }
@@ -502,14 +615,25 @@ class _ScanTabState extends State<ScanTab> with AutomaticKeepAliveClientMixin<Sc
   bool get wantKeepAlive => true;
 
   bool running = false;
-  String status = 'Taramak için butona bas.';
-  List<Result> results = [];
+  String? msg;
+  final Map<String, ScanData> store = {}; // zaman dilimine göre son tarama sonuçları
+
+  @override
+  void initState() {
+    super.initState();
+    for (final t in ['1d', '4h']) {
+      try {
+        final s = prefs.getString('scan:${widget.tabKey}:$t');
+        if (s != null) store[t] = ScanData.parse(s);
+      } catch (_) {}
+    }
+  }
 
   String get pk => identical(widget.p, standard) ? 'standard' : (identical(widget.p, meme) ? 'meme' : 'risky');
 
-  Future<void> buySim(Result r) async {
+  Future<void> buySim(Result r, String t) async {
     try {
-      await portfolio.buy(widget.ex, r, pk);
+      await portfolio.buy(widget.ex, r, pk, t);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Sanal alım yapıldı: ${r.sym}')));
       }
@@ -518,33 +642,43 @@ class _ScanTabState extends State<ScanTab> with AutomaticKeepAliveClientMixin<Sc
     }
   }
 
-  Future<void> scan() async {
+  Future<void> scan(String t) async {
+    final p = tfParams(widget.p, t);
     setState(() {
       running = true;
-      results = [];
-      status = 'Pariteler alınıyor...';
+      msg = 'Pariteler alınıyor...';
     });
     try {
       final syms = await widget.getSymbols();
       final out = <Result>[];
+      var failed = 0;
+      Object? lastErr;
       for (var i = 0; i < syms.length; i++) {
         if (!mounted) return;
-        setState(() => status = 'Taranıyor ${i + 1}/${syms.length}: ${syms[i]}');
+        setState(() => msg = 'Taranıyor ${i + 1}/${syms.length}: ${syms[i]}');
         try {
-          final cs = await fetchCandles(widget.ex, syms[i]);
-          if (cs.length >= widget.p.emaLen + 50) out.add(analyze(syms[i], cs, widget.p));
-        } catch (_) {}
+          final cs = await fetchCandles(widget.ex, syms[i], t);
+          if (cs.length >= p.emaLen + 50) out.add(analyze(syms[i], cs, p));
+        } catch (e) {
+          failed++;
+          lastErr = e;
+        }
         await Future.delayed(const Duration(milliseconds: 80));
       }
-      out.sort((a, b) => b.s.pf.compareTo(a.s.pf));
       if (!mounted) return;
-      setState(() {
-        results = out;
-        final k = out.where((r) => r.buyNow && r.good).length;
-        status = 'Bitti. ${out.length} coin tarandı, $k AL sinyali var.';
-      });
+      if (out.isEmpty) {
+        setState(() => msg = 'Hiçbir coin taranamadı. '
+            '${lastErr != null ? 'Son hata: $lastErr\n' : ''}'
+            'İnternet bağlantını (mümkünse Wi-Fi) kontrol edip tekrar dene. Önceki sonuçlar korundu.');
+      } else {
+        out.sort((a, b) => b.s.pf.compareTo(a.s.pf));
+        final d = ScanData(out, DateTime.now().millisecondsSinceEpoch);
+        store[t] = d;
+        await prefs.setString('scan:${widget.tabKey}:$t', d.encode());
+        setState(() => msg = failed > 0 ? '$failed coin alınamadı.' : null);
+      }
     } catch (e) {
-      if (mounted) setState(() => status = 'Hata: $e');
+      if (mounted) setState(() => msg = 'Hata: $e\nÖnceki sonuçlar korundu.');
     } finally {
       if (mounted) setState(() => running = false);
     }
@@ -553,64 +687,84 @@ class _ScanTabState extends State<ScanTab> with AutomaticKeepAliveClientMixin<Sc
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final signals = results.where((r) => r.buyNow && r.good).toList();
-    return ListView(
-      padding: const EdgeInsets.all(12),
-      children: [
-        Text(widget.note, style: const TextStyle(fontSize: 12)),
-        const SizedBox(height: 8),
-        FilledButton.icon(
-          onPressed: running ? null : scan,
-          icon: const Icon(Icons.search),
-          label: Text(running ? 'Taranıyor...' : '${widget.ex.name} Şimdi Tara'),
-        ),
-        Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Text(status)),
-        if (results.isNotEmpty) ...[
-          Text('AL sinyalleri (${signals.length})', style: Theme.of(context).textTheme.titleMedium),
-          if (signals.isEmpty) const Text('Bugün kriterleri sağlayan sinyal yok.'),
-          for (final r in signals)
-            Card(
-              child: Column(children: [
-              ListTile(
-                title: Text(r.sym),
-                subtitle: Text('Fiyat: ${r.price.toStringAsPrecision(6)}  Stop: ${r.stop.toStringAsPrecision(6)} '
-                    '(risk %${((r.price - r.stop) / r.price * 100).toStringAsFixed(1)})\n'
-                    'Geçmiş: ${r.s.n} işlem, kazanç %${(r.s.win * 100).toStringAsFixed(0)}, '
-                    'PF ${r.s.pf.toStringAsFixed(2)}, MaxDD %${(r.s.mdd * 100).toStringAsFixed(0)}, ${r.days} gün veri'),
-                isThreeLine: true,
+    return ValueListenableBuilder<String>(
+      valueListenable: timeframe,
+      builder: (context, t, _) {
+        final d = store[t];
+        final results = d?.results ?? <Result>[];
+        final signals = results.where((r) => r.buyNow && r.good).toList();
+        final tfName = t == '4h' ? '4 saatlik (son ~4000 mum, yaklaşık 1,8 yıl)' : 'günlük (tüm geçmiş)';
+        final unit = t == '4h' ? 'mum' : 'gün';
+        return ListView(
+          padding: const EdgeInsets.all(12),
+          children: [
+            Text('${widget.note}\nZaman dilimi: $tfName', style: const TextStyle(fontSize: 12)),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              onPressed: running ? null : () => scan(t),
+              icon: const Icon(Icons.search),
+              label: Text(running ? 'Taranıyor...' : '${widget.ex.name} ${t == '4h' ? '4 Saatlik' : 'Günlük'} Tara'),
+            ),
+            if (msg != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(msg!)),
+            if (d != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text(
+                  'Son tarama: ${fmtTime(d.ts)} (${results.length} coin, ${signals.length} AL sinyali)',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
               ),
-              ListenableBuilder(
-                listenable: portfolio,
-                builder: (context, _) {
-                  final has = portfolio.has(widget.ex.name, r.sym);
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 8, right: 8),
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      child: FilledButton.tonal(
-                        onPressed: has ? null : () => buySim(r),
-                        child: Text(has ? 'Sanal portföyde' : 'Sanal Al (${virtualUsdt.toStringAsFixed(0)} USDT)'),
-                      ),
+            if (d == null && msg == null)
+              const Padding(padding: EdgeInsets.only(top: 8), child: Text('Bu zaman dilimi için henüz tarama yok.')),
+            if (d != null) ...[
+              Text('AL sinyalleri (${signals.length})', style: Theme.of(context).textTheme.titleMedium),
+              if (signals.isEmpty) const Text('Bu taramada kriterleri sağlayan sinyal yok.'),
+              for (final r in signals)
+                Card(
+                  child: Column(children: [
+                    ListTile(
+                      title: Text(r.sym),
+                      subtitle: Text('Fiyat: ${r.price.toStringAsPrecision(6)}  Stop: ${r.stop.toStringAsPrecision(6)} '
+                          '(risk %${((r.price - r.stop) / r.price * 100).toStringAsFixed(1)})\n'
+                          'Geçmiş: ${r.s.n} işlem, kazanç %${(r.s.win * 100).toStringAsFixed(0)}, '
+                          'PF ${r.s.pf.toStringAsFixed(2)}, MaxDD %${(r.s.mdd * 100).toStringAsFixed(0)}, '
+                          '${r.days} $unit veri'),
+                      isThreeLine: true,
                     ),
-                  );
-                },
-              ),
-              ]),
-            ),
-          const SizedBox(height: 16),
-          Text('Backtest raporu (PF sırasıyla)', style: Theme.of(context).textTheme.titleMedium),
-          for (final r in results.where((r) => r.s.n > 0))
-            ListTile(
-              dense: true,
-              title: Text('${r.sym}${r.good ? '' : '  (filtreyi geçmedi)'}'),
-              subtitle: Text('${r.s.n} işlem | kazanç %${(r.s.win * 100).toStringAsFixed(0)} | '
-                  'PF ${r.s.pf.toStringAsFixed(2)} | DD %${(r.s.mdd * 100).toStringAsFixed(0)} | ${r.days} gün'),
-            ),
-          const SizedBox(height: 12),
-          const Text('Yatırım tavsiyesi değildir. Geçmiş performans geleceği garanti etmez.',
-              style: TextStyle(fontSize: 12)),
-        ],
-      ],
+                    ListenableBuilder(
+                      listenable: portfolio,
+                      builder: (context, _) {
+                        final has = portfolio.has(widget.ex.name, r.sym, t);
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 8, right: 8),
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: FilledButton.tonal(
+                              onPressed: has ? null : () => buySim(r, t),
+                              child: Text(has ? 'Sanal portföyde' : 'Sanal Al (${virtualUsdt.toStringAsFixed(0)} USDT)'),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ]),
+                ),
+              const SizedBox(height: 16),
+              Text('Backtest raporu (PF sırasıyla)', style: Theme.of(context).textTheme.titleMedium),
+              for (final r in results.where((r) => r.s.n > 0))
+                ListTile(
+                  dense: true,
+                  title: Text('${r.sym}${r.good ? '' : '  (filtreyi geçmedi)'}'),
+                  subtitle: Text('${r.s.n} işlem | kazanç %${(r.s.win * 100).toStringAsFixed(0)} | '
+                      'PF ${r.s.pf.toStringAsFixed(2)} | DD %${(r.s.mdd * 100).toStringAsFixed(0)} | ${r.days} $unit'),
+                ),
+              const SizedBox(height: 12),
+              const Text('Yatırım tavsiyesi değildir. Geçmiş performans geleceği garanti etmez.',
+                  style: TextStyle(fontSize: 12)),
+            ],
+          ],
+        );
+      },
     );
   }
 }
@@ -633,7 +787,7 @@ class _PortfolioViewState extends State<PortfolioView> {
   bool refreshing = false;
   String status = 'Güncel durumu görmek için "Durumu Yenile" butonuna bas.';
 
-  String key(Pos p) => '${p.ex}:${p.sym}';
+  String key(Pos p) => '${p.ex}:${p.sym}:${p.tf}';
 
   void snack(String m) {
     if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
@@ -648,15 +802,15 @@ class _PortfolioViewState extends State<PortfolioView> {
       try {
         final ex = exOf(p.ex);
         final price = await livePrice(ex, p.sym);
-        final cs = await fetchCandles(ex, p.sym);
-        final r = analyze(p.sym, cs, paramsOf(p.pk));
+        final cs = await fetchCandles(ex, p.sym, p.tf);
+        final r = analyze(p.sym, cs, tfParams(paramsOf(p.pk), p.tf));
         live[key(p)] = _Live(price, r.stop, r.price < r.stop);
       } catch (_) {}
     }
     if (!mounted) return;
     setState(() {
       refreshing = false;
-      status = 'Güncellendi.';
+      status = 'Güncellendi: ${fmtTime(DateTime.now().millisecondsSinceEpoch)}';
     });
   }
 
@@ -683,7 +837,7 @@ class _PortfolioViewState extends State<PortfolioView> {
     }
     return Card(
       child: ListTile(
-        title: Text('${p.sym} (${p.ex})'),
+        title: Text('${p.sym} (${p.ex}, ${tfLabel(p.tf)})'),
         subtitle: Text(sub),
         trailing: TextButton(onPressed: () => sell(p), child: const Text('Sanal Sat')),
       ),
@@ -726,7 +880,8 @@ class _PortfolioViewState extends State<PortfolioView> {
             for (final c in portfolio.closed)
               ListTile(
                 dense: true,
-                title: Text('${c.sym} (${c.ex})   %${c.pct.toStringAsFixed(1)}  (${c.gain.toStringAsFixed(2)} USDT)'),
+                title: Text(
+                    '${c.sym} (${c.ex}, ${tfLabel(c.tf)})   %${c.pct.toStringAsFixed(1)}  (${c.gain.toStringAsFixed(2)} USDT)'),
                 subtitle: Text('Giriş ${c.entry.toStringAsPrecision(6)} → Çıkış ${c.exit.toStringAsPrecision(6)}\n'
                     '${fmtTime(c.tsIn)} → ${fmtTime(c.tsOut)}'),
               ),
