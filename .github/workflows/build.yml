@@ -1,0 +1,44 @@
+name: APK Olustur
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dosyaları al
+        uses: actions/checkout@v4
+
+      - name: Java kur
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Flutter kur
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Android proje iskeletini oluştur
+        run: flutter create --org com.kripto --project-name kripto_tarayici --platforms=android .
+
+      - name: Kodu yerine koy ve http paketini ekle
+        run: |
+          cp main.dart lib/main.dart
+          flutter pub add http
+
+      - name: Internet izni ekle
+        run: sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+
+      - name: APK üret
+        run: flutter build apk --release
+
+      - name: APK dosyasını yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: kripto-tarayici-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
